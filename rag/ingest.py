@@ -18,11 +18,21 @@ Improvements over v1:
 
 import fitz
 import re
+import threading
+import time
 import spacy
 import chromadb
 from chromadb.utils import embedding_functions
 from collections import defaultdict
 from neo4j import Driver
+from neo4j.exceptions import TransientError
+
+# Serialize Neo4j graph writes in this process. Streamlit can run two
+# ingestions at once (second tab, rerun, double-click), and overlapping
+# MERGE updates on the same relationship deadlock Forseti.
+_GRAPH_WRITE_LOCK = threading.Lock()
+_WRITE_RETRIES = 8
+_WRITE_BATCH = 400
 
 
 # ─────────────────────────────────────────────
@@ -54,6 +64,8 @@ RELATION_RULES = {
     ("DATE",    "CARDINAL"): "has_value",        # Q3 2023 → figure
     ("DATE",    "PERCENT"):  "has_percentage",   # year → growth rate
 }
+
+_ALLOWED_RELATIONS = set(RELATION_RULES.values()) | {"related_to"}
 
 # Entity types we capture — now includes CARDINAL for raw numbers
 FINANCE_ENTITY_TYPES = {
@@ -171,6 +183,25 @@ def build_vector_index(chunks: list[dict], collection_name: str,
     return collection
 
 
+def get_vector_collection(collection_name: str,
+                          persist_dir: str = "./data/chroma_db") -> chromadb.Collection:
+    """
+    Re-open a persisted Chroma collection by name.
+
+    Streamlit reruns wipe live client handles stored in session_state,
+    so query-time lookup by name is more reliable than keeping the
+    Collection object from ingestion.
+    """
+    embedding_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
+        model_name="all-MiniLM-L6-v2"
+    )
+    client = chromadb.PersistentClient(path=persist_dir)
+    return client.get_collection(
+        name=collection_name,
+        embedding_function=embedding_fn,
+    )
+
+
 # ─────────────────────────────────────────────
 # STEP 4: KNOWLEDGE GRAPH (spaCy + NetworkX)
 # ─────────────────────────────────────────────
@@ -234,7 +265,25 @@ def ensure_constraints(driver: Driver) -> None:
         session.run(
             "CREATE CONSTRAINT entity_id IF NOT EXISTS "
             "FOR (e:Entity) REQUIRE e.id IS UNIQUE"
-        )
+        ).consume()
+
+
+def _run_write_with_retry(session, work) -> None:
+    """Retry Neo4j writes on deadlock / transient errors (official driver pattern)."""
+    last_error = None
+    for attempt in range(_WRITE_RETRIES):
+        try:
+            session.execute_write(work)
+            return
+        except TransientError as exc:
+            last_error = exc
+            time.sleep(0.2 * (2 ** attempt))
+    raise last_error
+
+
+def _chunks(rows: list, size: int):
+    for i in range(0, len(rows), size):
+        yield rows[i:i + size]
 
 
 def build_knowledge_graph(pages: list[dict], doc_name: str, driver: Driver) -> dict:
@@ -252,9 +301,10 @@ def build_knowledge_graph(pages: list[dict], doc_name: str, driver: Driver) -> d
 
     EDGE MODEL:
       Relationship type in Neo4j = relation.upper(), e.g. HAS_VALUE, HAS_PERCENTAGE.
-      Each relationship also stores relation (lowercase label), weight (co-occurrence
-      count) and pages (list of page numbers it was seen on) as properties, updated
-      via MERGE ON CREATE / ON MATCH — same semantics as the old NetworkX version.
+      Edges are stored as a single directed relationship with canonical
+      endpoint order (smaller entity id → larger id). That keeps lock
+      acquisition ordered and avoids Forseti deadlocks from undirected MERGE.
+      Properties: relation (lowercase label), weight, pages.
     """
     print("  Loading spaCy model...")
     try:
@@ -268,82 +318,118 @@ def build_knowledge_graph(pages: list[dict], doc_name: str, driver: Driver) -> d
 
     ensure_constraints(driver)
 
-    with driver.session() as session:
-        for page_data in pages:
-            doc = nlp(page_data["text"])
+    nodes_by_id = {}
+    # (relation, src_id, dst_id) -> {weight, pages}
+    edge_agg = {}
 
-            # Extract all entities from the whole page
-            entities = []
-            for ent in doc.ents:
-                if ent.label_ not in FINANCE_ENTITY_TYPES:
-                    continue
-                normalized = normalize_entity_text(ent.text, ent.label_)
-                if len(normalized) < 2:
-                    continue
-                entities.append({
-                    "node_id": f"{doc_name}::{ent.label_}::{normalized}",
-                    "label":   ent.label_,
-                    "text":    normalized,
-                    "raw":     ent.text.strip()
-                })
-
-            if not entities:
+    for page_data in pages:
+        doc = nlp(page_data["text"])
+        page_entities = {}
+        for ent in doc.ents:
+            if ent.label_ not in FINANCE_ENTITY_TYPES:
                 continue
+            normalized = normalize_entity_text(ent.text, ent.label_)
+            if len(normalized) < 2:
+                continue
+            node_id = f"{doc_name}::{ent.label_}::{normalized}"
+            page_entities[node_id] = {
+                "node_id": node_id,
+                "label": ent.label_,
+                "text": normalized,
+                "raw": ent.text.strip(),
+            }
+            nodes_by_id[node_id] = page_entities[node_id]
 
-            # ── Write nodes (batched with UNWIND) ──
-            node_rows = [
-                {"id": e["node_id"], "label": e["label"], "text": e["text"],
-                 "raw": e["raw"], "doc": doc_name}
-                for e in entities
-            ]
-            session.run(
-                """
-                UNWIND $rows AS row
-                MERGE (n:Entity {id: row.id})
-                SET n.label = row.label, n.text = row.text,
-                    n.raw = row.raw, n.doc = row.doc
-                """,
-                rows=node_rows
-            )
+        entities = list(page_entities.values())
+        if len(entities) < 2:
+            continue
 
-            # ── Write edges, grouped by relation type ──
-            # (grouped because relationship TYPE can't be parameterized in Cypher —
-            #  it's interpolated into the query string, so we batch same-type edges
-            #  together and only interpolate from our fixed, code-defined relation set)
-            edges_by_relation = defaultdict(list)
-            for i in range(len(entities)):
-                for j in range(i + 1, len(entities)):
-                    a = entities[i]["node_id"]
-                    b = entities[j]["node_id"]
-                    relation = get_relation(entities[i]["label"], entities[j]["label"])
-                    edges_by_relation[relation].append({
-                        "a": a, "b": b, "page": page_data["page"]
-                    })
+        page_num = page_data["page"]
+        for i in range(len(entities)):
+            for j in range(i + 1, len(entities)):
+                a, b = entities[i], entities[j]
+                if a["node_id"] == b["node_id"]:
+                    continue
+                relation = get_relation(a["label"], b["label"])
+                if relation not in _ALLOWED_RELATIONS:
+                    relation = "related_to"
+                src, dst = a["node_id"], b["node_id"]
+                if src > dst:
+                    src, dst = dst, src
+                key = (relation, src, dst)
+                bucket = edge_agg.get(key)
+                if bucket is None:
+                    edge_agg[key] = {"weight": 1, "pages": {page_num}}
+                else:
+                    bucket["weight"] += 1
+                    bucket["pages"].add(page_num)
 
-            for relation, rows in edges_by_relation.items():
-                rel_type = relation.upper()
-                session.run(
-                    f"""
+    node_rows = [
+        {"id": n["node_id"], "label": n["label"], "text": n["text"],
+         "raw": n["raw"], "doc": doc_name}
+        for n in nodes_by_id.values()
+    ]
+    edges_by_relation = defaultdict(list)
+    for (relation, src, dst), meta in edge_agg.items():
+        edges_by_relation[relation].append({
+            "a": src,
+            "b": dst,
+            "weight": meta["weight"],
+            "pages": sorted(meta["pages"]),
+        })
+    node_rows.sort(key=lambda n: n["id"])
+    for rows in edges_by_relation.values():
+        rows.sort(key=lambda r: (r["a"], r["b"]))
+
+    with _GRAPH_WRITE_LOCK, driver.session() as session:
+        def delete_doc(tx):
+            tx.run(
+                "MATCH (n:Entity {doc: $doc}) DETACH DELETE n",
+                doc=doc_name,
+            ).consume()
+
+        _run_write_with_retry(session, delete_doc)
+
+        for batch in _chunks(node_rows, _WRITE_BATCH):
+            def write_nodes(tx, rows=batch):
+                tx.run(
+                    """
                     UNWIND $rows AS row
-                    MATCH (a:Entity {{id: row.a}}), (b:Entity {{id: row.b}})
-                    MERGE (a)-[r:{rel_type}]-(b)
-                    ON CREATE SET r.weight = 1, r.pages = [row.page], r.relation = $relation
-                    ON MATCH SET
-                        r.weight = r.weight + 1,
-                        r.pages = CASE WHEN row.page IN r.pages
-                                       THEN r.pages ELSE r.pages + row.page END
+                    MERGE (n:Entity {id: row.id})
+                    SET n.label = row.label, n.text = row.text,
+                        n.raw = row.raw, n.doc = row.doc
                     """,
-                    rows=rows, relation=relation
-                )
+                    rows=rows,
+                ).consume()
 
-        # ── Stats for this document ──
+            _run_write_with_retry(session, write_nodes)
+
+        for relation, rows in edges_by_relation.items():
+            rel_type = relation.upper()
+            for batch in _chunks(rows, _WRITE_BATCH):
+                def write_edges(tx, rel=rel_type, rel_name=relation, edge_rows=batch):
+                    tx.run(
+                        f"""
+                        UNWIND $rows AS row
+                        MATCH (a:Entity {{id: row.a}}), (b:Entity {{id: row.b}})
+                        MERGE (a)-[r:{rel}]->(b)
+                        SET r.weight = row.weight,
+                            r.pages = row.pages,
+                            r.relation = $relation
+                        """,
+                        rows=edge_rows,
+                        relation=rel_name,
+                    ).consume()
+
+                _run_write_with_retry(session, write_edges)
+
         node_count = session.run(
             "MATCH (n:Entity {doc: $doc}) RETURN count(n) AS c", doc=doc_name
         ).single()["c"]
 
         edge_count = session.run(
-            "MATCH (:Entity {doc: $doc})-[r]-(:Entity {doc: $doc}) "
-            "RETURN count(DISTINCT r) AS c", doc=doc_name
+            "MATCH (:Entity {doc: $doc})-[r]->(:Entity {doc: $doc}) "
+            "RETURN count(r) AS c", doc=doc_name
         ).single()["c"]
 
         print(f"  Knowledge graph built in Neo4j — {node_count} nodes, {edge_count} edges")
@@ -351,12 +437,12 @@ def build_knowledge_graph(pages: list[dict], doc_name: str, driver: Driver) -> d
         print("  Sample edges (strongest):")
         sample = session.run(
             """
-            MATCH (a:Entity {doc: $doc})-[r]-(b:Entity {doc: $doc})
+            MATCH (a:Entity {doc: $doc})-[r]->(b:Entity {doc: $doc})
             RETURN a.text AS a_text, r.relation AS relation, r.weight AS weight, b.text AS b_text
             ORDER BY r.weight DESC
             LIMIT 5
             """,
-            doc=doc_name
+            doc=doc_name,
         )
         for row in sample:
             print(f"    {row['a_text']} ── {row['relation']}(w:{row['weight']}) ──> {row['b_text']}")

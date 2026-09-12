@@ -7,12 +7,11 @@ Layout:
   Sidebar  → upload PDF, trigger ingestion
   Main     → ask a question
              ↓
-             3 columns: Vector RAG | Graph RAG | Fusion
-             each shows: answer + what was retrieved
+             retrieved chunks for Vector RAG and Graph RAG
+             ↓
+             generated answers for Vector RAG | Graph RAG | Fusion
              ↓
              Hallucination score breakdown (claim by claim)
-             ↓
-             Reprompt result if score was low
 """
 
 import streamlit as st
@@ -22,11 +21,10 @@ import os
 import tempfile
 from dotenv import load_dotenv
 
-from rag.ingest import ingest_document
+from rag.ingest import ingest_document, get_vector_collection
 from rag.retriever import vector_retrieve, graph_retrieve, fuse_results
 from rag.generator import generate_answer
 from rag.scorer import score_answer
-from rag.reprompt import reprompt_if_needed
 
 load_dotenv()
 
@@ -44,6 +42,25 @@ def get_neo4j_driver():
     driver = GraphDatabase.driver(uri, auth=(user, password))
     driver.verify_connectivity()
     return driver
+
+
+def md_safe(text) -> str:
+    """
+    Streamlit markdown treats $...$ as LaTeX. Financial answers are full of
+    dollar amounts, so unescaped text often renders as blank or broken math.
+    """
+    if text is None:
+        return ""
+    return str(text).replace("$", r"\$")
+
+
+def show_answer(text: str) -> None:
+    body = (text or "").strip()
+    if not body:
+        st.warning("No answer was generated for this mode.")
+        return
+    with st.container(border=True):
+        st.markdown(md_safe(body))
 
 # ── Page config ──────────────────────────────
 st.set_page_config(
@@ -68,6 +85,8 @@ if "chunks" not in st.session_state:
     st.session_state.chunks = []
 if "pages" not in st.session_state:
     st.session_state.pages = []
+if "rag_run" not in st.session_state:
+    st.session_state.rag_run = None
 
 neo4j_driver = get_neo4j_driver()
 
@@ -99,6 +118,7 @@ with st.sidebar:
                 st.session_state.chunks = result["chunks"]
                 st.session_state.pages = result["pages"]
                 st.session_state.ingested = True
+                st.session_state.rag_run = None
 
             st.success("Ingestion complete!")
 
@@ -121,178 +141,152 @@ question = st.text_input(
     placeholder="e.g. What was the total revenue and how did it change year-over-year?"
 )
 
-col_thresh, col_topk = st.columns(2)
-with col_thresh:
-    threshold = st.slider("Hallucination threshold", 0.5, 1.0, 0.7, 0.05,
-                          help="Answers below this faithfulness score trigger a reprompt")
-with col_topk:
-    top_k = st.slider("Chunks to retrieve (top_k)", 2, 8, 4,
-                      help="How many chunks each retriever fetches")
+top_k = st.slider(
+    "Chunks to retrieve (top_k)",
+    2,
+    8,
+    4,
+    help="How many chunks each retriever fetches"
+)
 
 if st.button("Run RAG", type="primary", disabled=not question):
-
     client = OpenAI(api_key=api_key)
 
-    # ── RETRIEVAL ──────────────────────────────
-    with st.spinner("Retrieving..."):
-        vector_results = vector_retrieve(question, st.session_state.collection, top_k)
-        graph_results  = graph_retrieve(question, neo4j_driver, st.session_state.doc_name,
-                                        st.session_state.pages, top_k)
-        fusion_data    = fuse_results(vector_results, graph_results)
+    try:
+        collection = get_vector_collection(st.session_state.doc_name)
+        st.session_state.collection = collection
+    except Exception:
+        collection = st.session_state.collection
 
-    # ── GENERATION ─────────────────────────────
+    if collection is None:
+        st.error("Vector index is missing. Re-ingest the document.")
+        st.stop()
+
+    with st.spinner("Retrieving..."):
+        vector_results = vector_retrieve(question, collection, top_k)
+        graph_results = graph_retrieve(
+            question, neo4j_driver, st.session_state.doc_name,
+            st.session_state.pages, top_k
+        )
+        fusion_data = fuse_results(vector_results, graph_results)
+
     with st.spinner("Generating answers..."):
         vector_context = "\n\n".join(r["text"] for r in vector_results)
-        graph_context  = "\n\n".join(r["text"] for r in graph_results) if graph_results else "No graph results found."
+        graph_context = (
+            "\n\n".join(r["text"] for r in graph_results)
+            if graph_results else "No graph results found."
+        )
         fusion_context = fusion_data["context_string"]
 
-        vector_answer  = generate_answer(question, vector_context, client, mode="vector")
-        graph_answer   = generate_answer(question, graph_context,  client, mode="graph")
-        fusion_answer  = generate_answer(question, fusion_context, client, mode="fusion")
-
-    # ── DISPLAY: 3 columns ─────────────────────
-    st.divider()
-    st.header("3. Results")
-
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-        st.subheader("🔵 Vector RAG")
-        st.write(vector_answer)
-        with st.expander(f"Retrieved chunks ({len(vector_results)})"):
-            for r in vector_results:
-                st.markdown(f"**Page {r['page']} | similarity: {r['similarity_score']}**")
-                st.caption(r["text"][:300] + "...")
-                st.divider()
-
-    with col2:
-        st.subheader("🟣 Graph RAG")
-        if graph_results:
-            st.write(graph_answer)
-            with st.expander(f"Graph context ({len(graph_results)} pages)"):
-                if graph_results and graph_results[0].get("graph_context"):
-                    st.markdown("**Entity relationships found:**")
-                    for gc in graph_results[0]["graph_context"][:5]:
-                        st.caption(
-                            f"**{gc['seed_entity']}** ↔ **{gc['related_entity']}** "
-                            f"({gc['relation_type']}, co-occurs {gc['co_occurrence_count']}×)"
-                        )
-                st.divider()
-                for r in graph_results:
-                    st.markdown(f"**Page {r['page']}** (entity match)")
-                    st.caption(r["text"][:300] + "...")
-                    st.divider()
-        else:
-            st.warning("Graph RAG found no matching entities for this question.")
-            st.caption("Try a question that mentions a specific company, person, or financial metric.")
-
-    with col3:
-        st.subheader("🟡 Fusion")
-        st.write(fusion_answer)
-        with st.expander("Fusion details"):
-            st.markdown(f"**Vector pages:** {fusion_data['vector_only_pages']}")
-            st.markdown(f"**Graph-only pages:** {fusion_data['graph_only_pages']}")
-            for ctx in fusion_data["fused_chunks"]:
-                tag = "🔵 Vector" if ctx["source"] == "vector" else "🟣 Graph"
-                score_str = f" | sim={ctx['score']}" if ctx["score"] else ""
-                st.markdown(f"**{tag} | page {ctx['page']}{score_str}**")
-                st.caption(ctx["text"][:300] + "...")
-                st.divider()
-
-    # ── HALLUCINATION SCORING ──────────────────
-    st.divider()
-    st.header("4. Hallucination Check (Fusion Answer)")
+        vector_answer = generate_answer(question, vector_context, client, mode="vector")
+        graph_answer = generate_answer(question, graph_context, client, mode="graph")
+        fusion_answer = generate_answer(question, fusion_context, client, mode="fusion")
 
     with st.spinner("Verifying claims against source document..."):
-        all_source_chunks = fusion_data["fused_chunks"]
-        score_result = score_answer(fusion_answer, all_source_chunks, client)
+        score_result = score_answer(fusion_answer, fusion_data["fused_chunks"], client)
 
-    # Score gauge
-    score = score_result["faithfulness_score"]
-    color = "green" if score >= threshold else "orange" if score >= 0.5 else "red"
+    st.session_state.rag_run = {
+        "question": question,
+        "vector_results": vector_results,
+        "graph_results": graph_results,
+        "fusion_data": fusion_data,
+        "vector_answer": vector_answer,
+        "graph_answer": graph_answer,
+        "fusion_answer": fusion_answer,
+        "score_result": score_result,
+    }
 
-    st.metric(
-        "Faithfulness Score",
-        f"{score:.0%}",
-        help="% of claims in the answer that are supported by the source document"
-    )
+run = st.session_state.rag_run
+if not run:
+    st.stop()
 
-    col_a, col_b, col_c = st.columns(3)
-    col_a.metric("✅ Supported",     score_result["supported"])
-    col_b.metric("❌ Contradicted",  score_result["contradicted"])
-    col_c.metric("❓ Not found",     score_result["not_found"])
+vector_results = run["vector_results"]
+graph_results = run["graph_results"]
+fusion_data = run["fusion_data"]
+vector_answer = run["vector_answer"]
+graph_answer = run["graph_answer"]
+fusion_answer = run["fusion_answer"]
+score_result = run["score_result"]
+score = score_result["faithfulness_score"]
 
-    # Per-claim breakdown table
-    if score_result.get("skipped_reason"):
-        st.warning(f"Scoring skipped: {score_result['skipped_reason']}")
-    st.subheader("Claim-by-claim breakdown")
-    for r in score_result["claim_results"]:
-        verdict_icon = {"SUPPORTED": "✅", "CONTRADICTED": "❌", "NOT_FOUND": "❓"}.get(r["verdict"], "❓")
-        with st.expander(f"{verdict_icon} {r['claim']}"):
-            st.caption(f"**Verdict:** {r['verdict']}  |  **Confidence:** {r['confidence']}")
-            st.caption(f"**Evidence:** {r['evidence']}")
+st.divider()
+st.header("3. Retrieved Chunks")
+st.caption(f"Question: {run['question']}")
 
-    # ── REPROMPT ───────────────────────────────
-    # ── REPROMPT ───────────────────────────────
-    if score < threshold:
-        st.divider()
-        st.header("5. Reprompt (score below threshold)")
-        st.caption(f"Score {score:.0%} < threshold {threshold:.0%}")
+chunk_col1, chunk_col2 = st.columns(2)
 
-        enable_reprompt = st.toggle("Enable reprompt", value=True,
-                                    help="Turn off to skip reprompting and keep the fusion answer as-is")
+with chunk_col1:
+    st.subheader("Vector RAG Chunks")
+    if not vector_results:
+        st.warning("No vector chunks were retrieved.")
+    for r in vector_results:
+        with st.container(border=True):
+            st.markdown(f"**Page {r['page']} | similarity: {r['similarity_score']}**")
+            st.caption(md_safe(r["text"][:300] + "..."))
 
-        if not enable_reprompt:
-            st.info("Reprompt disabled — fusion answer is the final output.")
-            st.stop()
-
-        with st.spinner("Reprompting..."):
-            reprompt_result = reprompt_if_needed(
-                question=question,
-                original_answer=fusion_answer,
-                score_result=score_result,
-                source_chunks=all_source_chunks,
-                client=client,
-                threshold=threshold
-            )
-
-        st.success(f"Reprompt complete after {reprompt_result['reprompt_count']} attempt(s)")
-        st.metric("Final score", f"{reprompt_result['final_score']:.0%}")
-
-        # Score journey across all attempts
-        history = reprompt_result["score_history"]
-        history_str = " → ".join(f"`{s:.0%}`" for s in history)
-        st.markdown(f"**Score journey:** {history_str}")
-
-        # Per-attempt breakdown
-        for attempt in reprompt_result["attempts_log"]:
-            n = attempt["attempt_number"]
-            before = attempt["score_before"]
-            after  = attempt["score_after"]
-            passed = attempt["passed_threshold"]
-            icon   = "✅" if passed else "❌"
-
-            with st.expander(f"{icon} Attempt {n} — score {before:.0%} → {after:.0%} (threshold: {attempt['threshold']:.0%})"):
-
-                st.markdown("**Claims that were excluded (failed in previous check):**")
-                for claim in attempt["failed_claims_sent"]:
-                    st.caption(f"🚫 {claim}")
-
-                st.markdown("**Constrained prompt sent to LLM:**")
-                st.code(attempt["constrained_prompt"], language="text")
-
-                st.markdown("**LLM reply:**")
-                st.info(attempt["answer"])
-
-                st.markdown("**Claim verification for this reply:**")
-                for r in attempt["claim_results"]:
-                    verdict_icon = {"SUPPORTED": "✅", "CONTRADICTED": "❌", "NOT_FOUND": "❓"}.get(r["verdict"], "❓")
-                    st.caption(f"{verdict_icon} {r['claim']} — {r['verdict']} (confidence: {r['confidence']})")
-
-        st.subheader("Final Answer")
-        st.write(reprompt_result["final_answer"])
-
+with chunk_col2:
+    st.subheader("Graph RAG Chunks")
+    if graph_results:
+        if graph_results[0].get("graph_context"):
+            with st.expander("Entity relationships found", expanded=True):
+                for gc in graph_results[0]["graph_context"][:5]:
+                    st.caption(
+                        f"**{gc['seed_entity']}** ↔ **{gc['related_entity']}** "
+                        f"({gc['relation_type']}, co-occurs {gc['co_occurrence_count']}×)"
+                    )
+        for r in graph_results:
+            with st.container(border=True):
+                st.markdown(f"**Page {r['page']}** (entity match)")
+                st.caption(md_safe(r["text"][:300] + "..."))
     else:
-        st.success(f"Score {score:.0%} ≥ threshold {threshold:.0%} — no reprompt needed.")
-        st.subheader("Final Answer")
-        st.write(fusion_answer)
+        st.warning("Graph RAG found no matching entities for this question.")
+        st.caption("Try a question that mentions a specific company, person, or financial metric.")
+
+st.divider()
+st.header("4. Generated Answers")
+
+col1, col2, col3 = st.columns(3)
+
+with col1:
+    st.subheader("Vector RAG")
+    show_answer(vector_answer)
+
+with col2:
+    st.subheader("Graph RAG")
+    show_answer(graph_answer)
+
+with col3:
+    st.subheader("Fusion")
+    show_answer(fusion_answer)
+    with st.expander("Fusion details"):
+        st.markdown(f"**Vector pages:** {fusion_data['vector_only_pages']}")
+        st.markdown(f"**Graph-only pages:** {fusion_data['graph_only_pages']}")
+        for ctx in fusion_data["fused_chunks"]:
+            tag = "🔵 Vector" if ctx["source"] == "vector" else "🟣 Graph"
+            score_str = f" | sim={ctx['score']}" if ctx["score"] else ""
+            st.markdown(f"**{tag} | page {ctx['page']}{score_str}**")
+            st.caption(md_safe(ctx["text"][:300] + "..."))
+            st.divider()
+
+st.divider()
+st.header("5. Hallucination Check (Fusion Answer)")
+
+st.metric(
+    "Faithfulness Score",
+    f"{score:.0%}",
+    help="% of claims in the answer that are supported by the source document"
+)
+
+col_a, col_b, col_c = st.columns(3)
+col_a.metric("✅ Supported", score_result["supported"])
+col_b.metric("❌ Contradicted", score_result["contradicted"])
+col_c.metric("❓ Not found", score_result["not_found"])
+
+if score_result.get("skipped_reason"):
+    st.warning(f"Scoring skipped: {score_result['skipped_reason']}")
+st.subheader("Claim-by-claim breakdown")
+for r in score_result["claim_results"]:
+    verdict_icon = {"SUPPORTED": "✅", "CONTRADICTED": "❌", "NOT_FOUND": "❓"}.get(r["verdict"], "❓")
+    with st.expander(f"{verdict_icon} {md_safe(r['claim'])}"):
+        st.caption(f"**Verdict:** {r['verdict']}  |  **Confidence:** {r['confidence']}")
+        st.caption(f"**Evidence:** {md_safe(r['evidence'])}")
