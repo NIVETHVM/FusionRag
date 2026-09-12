@@ -14,6 +14,22 @@ import chromadb
 from chromadb.utils import embedding_functions
 from neo4j import Driver
 
+FINANCE_QUERY_ALIASES = {
+    "revenue": ["revenue", "net sales", "sales", "turnover"],
+    "net income": ["net income", "net earnings", "profit", "earnings"],
+    "operating income": ["operating income", "income from operations"],
+    "gross margin": ["gross margin", "gross profit margin"],
+    "operating margin": ["operating margin"],
+    "eps": ["eps", "earnings per share", "diluted earnings per share"],
+    "total assets": ["total assets", "assets"],
+    "total liabilities": ["total liabilities", "liabilities"],
+    "cash flow": ["cash flow", "operating cash flow", "cash provided by operating activities"],
+    "debt": ["debt", "borrowings"],
+    "salary": ["salary", "package", "ctc", "compensation"],
+    "offers": ["offers", "placements", "placement offers"],
+    "placement percentage": ["placement percentage", "placement rate", "placed"],
+}
+
 
 # ─────────────────────────────────────────────
 # QUESTION TYPE DETECTOR
@@ -55,6 +71,19 @@ def detect_question_intent(question: str) -> list[str]:
     # Default: follow all relation types
     return ["has_value", "has_percentage", "has_person", "reported_in",
             "located_in", "works_at", "co_occurs_with", "related_to"]
+
+
+def detect_metric_terms(question: str) -> list[str]:
+    """
+    Maps user wording to canonical finance metrics stored during ingestion.
+    Example: "sales" and "turnover" both target the "revenue" metric node.
+    """
+    q = question.lower()
+    matches = []
+    for canonical, aliases in FINANCE_QUERY_ALIASES.items():
+        if any(alias in q for alias in aliases):
+            matches.append(canonical)
+    return matches
 
 
 # ─────────────────────────────────────────────
@@ -113,8 +142,46 @@ def graph_retrieve(question: str, driver: Driver, doc_name: str,
 
     # Detect what kind of answer the question is looking for
     relevant_relations = detect_question_intent(question)
+    metric_terms = detect_metric_terms(question)
 
     with driver.session() as session:
+        metric_rows = []
+        if metric_terms:
+            metric_rows = session.run(
+                """
+                MATCH (m:Metric {doc: $doc})-[r:HAS_VALUE]->(v:Value {doc: $doc})
+                WHERE m.text IN $metrics
+                RETURN m.text AS metric, v.text AS value, v.year AS year,
+                       r.page AS page, r.evidence AS evidence, r.alias AS alias,
+                       r.weight AS weight
+                ORDER BY r.weight DESC, r.page ASC
+                LIMIT $limit
+                """,
+                doc=doc_name,
+                metrics=metric_terms,
+                limit=top_k,
+            ).data()
+
+        if metric_rows:
+            graph_context = []
+            retrieved = []
+            for row in metric_rows:
+                year_suffix = f" ({row['year']})" if row.get("year") else ""
+                graph_context.append({
+                    "seed_entity": row["metric"],
+                    "related_entity": f"{row['value']}{year_suffix}",
+                    "relation_type": "metric_value",
+                    "co_occurrence_count": row["weight"],
+                    "pages": [row["page"]],
+                })
+                retrieved.append({
+                    "text": row["evidence"],
+                    "page": row["page"],
+                    "graph_context": graph_context,
+                    "similarity_score": None,
+                })
+            return retrieved
+
         # Step 1: Pull all entity texts/ids for this document, match in Python
         # (substring/word-overlap matching is easier here than in Cypher)
         all_entities = session.run(

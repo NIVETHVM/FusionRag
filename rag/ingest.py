@@ -6,8 +6,9 @@ What this file does:
   2. Extracts raw text page by page using PyMuPDF
   3. Splits text into overlapping chunks  --> feeds Vector RAG
   4. Embeds each chunk and stores in ChromaDB (Vector index)
-  5. Runs spaCy NER to find named entities
-  6. Builds a typed knowledge graph using NetworkX --> feeds Graph RAG
+  5. Extracts finance metric/value evidence
+  6. Runs spaCy NER to find named entities
+  7. Builds a typed knowledge graph in Neo4j --> feeds Graph RAG
 
 Improvements over v1:
   - CARDINAL added as entity type (captures offer counts like "31", "45")
@@ -66,6 +67,29 @@ RELATION_RULES = {
 }
 
 _ALLOWED_RELATIONS = set(RELATION_RULES.values()) | {"related_to"}
+
+FINANCE_METRIC_ALIASES = {
+    "revenue": ["revenue", "net sales", "sales", "turnover"],
+    "net income": ["net income", "net earnings", "profit", "earnings"],
+    "operating income": ["operating income", "income from operations"],
+    "gross margin": ["gross margin", "gross profit margin"],
+    "operating margin": ["operating margin"],
+    "eps": ["eps", "earnings per share", "diluted earnings per share"],
+    "total assets": ["total assets", "assets"],
+    "total liabilities": ["total liabilities", "liabilities"],
+    "cash flow": ["cash flow", "operating cash flow", "cash provided by operating activities"],
+    "debt": ["debt", "borrowings"],
+    "salary": ["salary", "package", "ctc", "compensation"],
+    "offers": ["offers", "placements", "placement offers"],
+    "placement percentage": ["placement percentage", "placement rate", "placed"],
+}
+
+_VALUE_RE = re.compile(
+    r"(?:(?:[$€£₹]\s*)?\d[\d,]*(?:\.\d+)?\s*(?:million|billion|trillion|lakhs?|crores?|%|percent)?)",
+    re.IGNORECASE,
+)
+_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+_BARE_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
 
 # Entity types we capture — now includes CARDINAL for raw numbers
 FINANCE_ENTITY_TYPES = {
@@ -241,6 +265,68 @@ def normalize_entity_text(text: str, label: str) -> str:
     return text.lower().strip()
 
 
+def split_evidence_sentences(text: str) -> list[str]:
+    """Split PDF text into compact evidence snippets without requiring NLP models."""
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    return [
+        s.strip()
+        for s in re.split(r"(?<=[.!?])\s+|\n+", cleaned)
+        if len(s.strip()) >= 20
+    ]
+
+
+def is_bare_year(value: str) -> bool:
+    return bool(_BARE_YEAR_RE.match(value.strip()))
+
+
+def extract_finance_metric_facts(pages: list[dict], doc_name: str) -> list[dict]:
+    """
+    Finds metric/value/year facts with evidence text.
+
+    This complements spaCy NER because financial metric labels like "revenue",
+    "net income", and "operating margin" are usually not named entities.
+    """
+    facts = []
+    seen = set()
+
+    for page_data in pages:
+        page_num = page_data["page"]
+        for sentence in split_evidence_sentences(page_data["text"]):
+            sentence_lower = sentence.lower()
+            values = _VALUE_RE.findall(sentence)
+            if not values:
+                continue
+
+            years = _YEAR_RE.findall(sentence)
+            year = years[0] if years else ""
+
+            for canonical, aliases in FINANCE_METRIC_ALIASES.items():
+                matched_alias = next((a for a in aliases if a in sentence_lower), None)
+                if not matched_alias:
+                    continue
+
+                fact_values = [v for v in values if not is_bare_year(v)]
+                for value in fact_values[:4]:
+                    normalized_value = value.strip()
+                    key = (canonical, normalized_value.lower(), year, page_num, sentence)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    facts.append({
+                        "doc": doc_name,
+                        "metric_id": f"{doc_name}::METRIC::{canonical}",
+                        "metric": canonical,
+                        "alias": matched_alias,
+                        "value_id": f"{doc_name}::VALUE::{canonical}::{normalized_value.lower()}::{year or 'no_year'}::{page_num}",
+                        "value": normalized_value,
+                        "year": year,
+                        "page": page_num,
+                        "evidence": sentence[:1000],
+                    })
+
+    return facts
+
+
 def get_relation(label_a: str, label_b: str) -> str:
     """
     Returns the relationship type for a pair of entity labels.
@@ -265,6 +351,14 @@ def ensure_constraints(driver: Driver) -> None:
         session.run(
             "CREATE CONSTRAINT entity_id IF NOT EXISTS "
             "FOR (e:Entity) REQUIRE e.id IS UNIQUE"
+        ).consume()
+        session.run(
+            "CREATE CONSTRAINT metric_id IF NOT EXISTS "
+            "FOR (m:Metric) REQUIRE m.id IS UNIQUE"
+        ).consume()
+        session.run(
+            "CREATE CONSTRAINT value_id IF NOT EXISTS "
+            "FOR (v:Value) REQUIRE v.id IS UNIQUE"
         ).consume()
 
 
@@ -369,6 +463,7 @@ def build_knowledge_graph(pages: list[dict], doc_name: str, driver: Driver) -> d
          "raw": n["raw"], "doc": doc_name}
         for n in nodes_by_id.values()
     ]
+    metric_rows = extract_finance_metric_facts(pages, doc_name)
     edges_by_relation = defaultdict(list)
     for (relation, src, dst), meta in edge_agg.items():
         edges_by_relation[relation].append({
@@ -384,7 +479,7 @@ def build_knowledge_graph(pages: list[dict], doc_name: str, driver: Driver) -> d
     with _GRAPH_WRITE_LOCK, driver.session() as session:
         def delete_doc(tx):
             tx.run(
-                "MATCH (n:Entity {doc: $doc}) DETACH DELETE n",
+                "MATCH (n {doc: $doc}) DETACH DELETE n",
                 doc=doc_name,
             ).consume()
 
@@ -403,6 +498,29 @@ def build_knowledge_graph(pages: list[dict], doc_name: str, driver: Driver) -> d
                 ).consume()
 
             _run_write_with_retry(session, write_nodes)
+
+        for batch in _chunks(metric_rows, _WRITE_BATCH):
+            def write_metric_facts(tx, rows=batch):
+                tx.run(
+                    """
+                    UNWIND $rows AS row
+                    MERGE (m:Metric {id: row.metric_id})
+                    SET m.text = row.metric, m.doc = row.doc
+                    MERGE (v:Value {id: row.value_id})
+                    SET v.text = row.value, v.year = row.year, v.doc = row.doc
+                    MERGE (m)-[r:HAS_VALUE]->(v)
+                    SET r.relation = 'metric_value',
+                        r.alias = row.alias,
+                        r.year = row.year,
+                        r.page = row.page,
+                        r.pages = [row.page],
+                        r.evidence = row.evidence,
+                        r.weight = 10
+                    """,
+                    rows=rows,
+                ).consume()
+
+            _run_write_with_retry(session, write_metric_facts)
 
         for relation, rows in edges_by_relation.items():
             rel_type = relation.upper()
@@ -424,15 +542,16 @@ def build_knowledge_graph(pages: list[dict], doc_name: str, driver: Driver) -> d
                 _run_write_with_retry(session, write_edges)
 
         node_count = session.run(
-            "MATCH (n:Entity {doc: $doc}) RETURN count(n) AS c", doc=doc_name
+            "MATCH (n {doc: $doc}) RETURN count(n) AS c", doc=doc_name
         ).single()["c"]
 
         edge_count = session.run(
-            "MATCH (:Entity {doc: $doc})-[r]->(:Entity {doc: $doc}) "
+            "MATCH (a {doc: $doc})-[r]->(b {doc: $doc}) "
             "RETURN count(r) AS c", doc=doc_name
         ).single()["c"]
 
         print(f"  Knowledge graph built in Neo4j — {node_count} nodes, {edge_count} edges")
+        print(f"  Extracted {len(metric_rows)} finance metric facts")
 
         print("  Sample edges (strongest):")
         sample = session.run(
