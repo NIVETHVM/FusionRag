@@ -98,8 +98,12 @@ with st.sidebar:
     api_key = os.getenv("OPENAI_API_KEY", "")
 
 
-    if uploaded_file and api_key:
-        if st.button("Ingest Document", type="primary"):
+    if not api_key:
+        st.warning("OPENAI_API_KEY is missing. Add it to .env, then restart Streamlit.")
+
+    can_ingest = uploaded_file is not None and bool(api_key)
+    if st.button("Ingest Document", type="primary", disabled=not can_ingest):
+        if uploaded_file and api_key:
             with st.spinner("Ingesting... this takes 1-2 minutes for large PDFs"):
                 # Save uploaded file to a temp path
                 with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
@@ -183,7 +187,9 @@ if st.button("Run RAG", type="primary", disabled=not question):
         fusion_answer = generate_answer(question, fusion_context, client, mode="fusion")
 
     with st.spinner("Verifying claims against source document..."):
-        score_result = score_answer(fusion_answer, fusion_data["fused_chunks"], client)
+        vector_score_result = score_answer(vector_answer, vector_results, client)
+        graph_score_result = score_answer(graph_answer, graph_results, client)
+        fusion_score_result = score_answer(fusion_answer, fusion_data["fused_chunks"], client)
 
     st.session_state.rag_run = {
         "question": question,
@@ -193,7 +199,11 @@ if st.button("Run RAG", type="primary", disabled=not question):
         "vector_answer": vector_answer,
         "graph_answer": graph_answer,
         "fusion_answer": fusion_answer,
-        "score_result": score_result,
+        "score_results": {
+            "Vector": vector_score_result,
+            "Graph": graph_score_result,
+            "Fusion": fusion_score_result,
+        },
     }
 
 run = st.session_state.rag_run
@@ -206,8 +216,9 @@ fusion_data = run["fusion_data"]
 vector_answer = run["vector_answer"]
 graph_answer = run["graph_answer"]
 fusion_answer = run["fusion_answer"]
-score_result = run["score_result"]
-score = score_result["faithfulness_score"]
+score_results = run.get("score_results")
+if score_results is None:
+    score_results = {"Fusion": run["score_result"]}
 
 st.divider()
 st.header("3. Retrieved Chunks")
@@ -269,24 +280,35 @@ with col3:
             st.divider()
 
 st.divider()
-st.header("5. Hallucination Check (Fusion Answer)")
+st.header("5. Hallucination Check")
 
-st.metric(
-    "Faithfulness Score",
-    f"{score:.0%}",
-    help="% of claims in the answer that are supported by the source document"
-)
+score_cols = st.columns(len(score_results))
+for col, (mode_name, result) in zip(score_cols, score_results.items()):
+    with col:
+        st.subheader(mode_name)
+        st.metric(
+            "Faithfulness Score",
+            f"{result['faithfulness_score']:.0%}",
+            help="% of claims in the answer that are supported by the source document"
+        )
+        st.caption(
+            f"Supported: {result['supported']} | "
+            f"Contradicted: {result['contradicted']} | "
+            f"Not found: {result['not_found']}"
+        )
+        if result.get("skipped_reason"):
+            st.warning(f"Scoring skipped: {result['skipped_reason']}")
 
-col_a, col_b, col_c = st.columns(3)
-col_a.metric("✅ Supported", score_result["supported"])
-col_b.metric("❌ Contradicted", score_result["contradicted"])
-col_c.metric("❓ Not found", score_result["not_found"])
-
-if score_result.get("skipped_reason"):
-    st.warning(f"Scoring skipped: {score_result['skipped_reason']}")
 st.subheader("Claim-by-claim breakdown")
-for r in score_result["claim_results"]:
-    verdict_icon = {"SUPPORTED": "✅", "CONTRADICTED": "❌", "NOT_FOUND": "❓"}.get(r["verdict"], "❓")
-    with st.expander(f"{verdict_icon} {md_safe(r['claim'])}"):
-        st.caption(f"**Verdict:** {r['verdict']}  |  **Confidence:** {r['confidence']}")
-        st.caption(f"**Evidence:** {md_safe(r['evidence'])}")
+for mode_name, result in score_results.items():
+    with st.expander(f"{mode_name} claims ({result['total_claims']})", expanded=(mode_name == "Fusion")):
+        if not result["claim_results"]:
+            st.caption("No claims to show.")
+        for r in result["claim_results"]:
+            verdict_icon = {"SUPPORTED": "✅", "CONTRADICTED": "❌", "NOT_FOUND": "❓"}.get(r["verdict"], "❓")
+            st.caption(
+                f"{verdict_icon} {md_safe(r['claim'])} — {r['verdict']} "
+                f"(confidence: {r['confidence']})"
+            )
+            st.caption(f"Evidence: {md_safe(r['evidence'])}")
+            st.divider()

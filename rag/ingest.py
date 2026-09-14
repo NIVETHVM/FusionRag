@@ -69,16 +69,25 @@ RELATION_RULES = {
 _ALLOWED_RELATIONS = set(RELATION_RULES.values()) | {"related_to"}
 
 FINANCE_METRIC_ALIASES = {
-    "revenue": ["revenue", "net sales", "sales", "turnover"],
-    "net income": ["net income", "net earnings", "profit", "earnings"],
+    "revenue": ["revenue", "net revenue", "total revenue", "net sales", "sales", "turnover"],
+    "net income": ["net income", "net earnings", "net profit", "profit", "earnings"],
     "operating income": ["operating income", "income from operations"],
     "gross margin": ["gross margin", "gross profit margin"],
+    "gross profit": ["gross profit"],
     "operating margin": ["operating margin"],
     "eps": ["eps", "earnings per share", "diluted earnings per share"],
     "total assets": ["total assets", "assets"],
     "total liabilities": ["total liabilities", "liabilities"],
+    "shareholders equity": ["shareholders' equity", "shareholders equity", "stockholders' equity", "equity"],
+    "operating expenses": ["operating expenses", "operating expense", "opex"],
+    "cost of revenue": ["cost of revenue", "cost of sales", "cost of goods sold", "cogs"],
     "cash flow": ["cash flow", "operating cash flow", "cash provided by operating activities"],
+    "free cash flow": ["free cash flow", "fcf"],
     "debt": ["debt", "borrowings"],
+    "ebitda": ["ebitda", "adjusted ebitda"],
+    "research and development": ["research and development", "r&d", "research expense"],
+    "arr": ["arr", "annual recurring revenue"],
+    "bookings": ["bookings", "gross bookings"],
     "salary": ["salary", "package", "ctc", "compensation"],
     "offers": ["offers", "placements", "placement offers"],
     "placement percentage": ["placement percentage", "placement rate", "placed"],
@@ -267,16 +276,61 @@ def normalize_entity_text(text: str, label: str) -> str:
 
 def split_evidence_sentences(text: str) -> list[str]:
     """Split PDF text into compact evidence snippets without requiring NLP models."""
-    cleaned = re.sub(r"\s+", " ", text).strip()
-    return [
-        s.strip()
-        for s in re.split(r"(?<=[.!?])\s+|\n+", cleaned)
-        if len(s.strip()) >= 20
-    ]
+    pieces = []
+    for raw_line in text.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        pieces.extend(re.split(r"(?<=[.!?])\s+", line))
+    return [s.strip() for s in pieces if len(s.strip()) >= 20]
 
 
 def is_bare_year(value: str) -> bool:
     return bool(_BARE_YEAR_RE.match(value.strip()))
+
+
+def is_percentage_value(value: str) -> bool:
+    lowered = value.lower()
+    return "%" in lowered or "percent" in lowered
+
+
+def metric_accepts_value(metric: str, value: str) -> bool:
+    if metric in {"gross margin", "operating margin", "placement percentage"}:
+        return is_percentage_value(value)
+    if metric in {"revenue", "net income", "operating income", "gross profit",
+                  "total assets", "total liabilities", "shareholders equity",
+                  "operating expenses", "cost of revenue", "cash flow",
+                  "free cash flow", "debt", "ebitda", "research and development",
+                  "arr", "bookings", "salary"}:
+        return not is_percentage_value(value)
+    return True
+
+
+def extract_entity_hints(sentence: str) -> list[str]:
+    hints = re.findall(r"\b[A-Z][A-Za-z&.'-]*(?:\s+[A-Z][A-Za-z&.'-]*){0,4}", sentence)
+    return sorted({h.strip().lower() for h in hints if len(h.strip()) > 2})[:8]
+
+
+def closest_values(sentence: str, alias: str, metric: str = "", limit: int = 2) -> list[str]:
+    alias_match = re.search(re.escape(alias), sentence, re.IGNORECASE)
+    if not alias_match:
+        return []
+
+    candidates = []
+    for match in _VALUE_RE.finditer(sentence):
+        value = match.group().strip()
+        if is_bare_year(value):
+            continue
+        if metric and not metric_accepts_value(metric, value):
+            continue
+        distance = min(
+            abs(match.start() - alias_match.end()),
+            abs(alias_match.start() - match.end()),
+        )
+        candidates.append((distance, match.start(), value))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [value for _, _, value in candidates[:limit]]
 
 
 def extract_finance_metric_facts(pages: list[dict], doc_name: str) -> list[dict]:
@@ -305,8 +359,8 @@ def extract_finance_metric_facts(pages: list[dict], doc_name: str) -> list[dict]
                 if not matched_alias:
                     continue
 
-                fact_values = [v for v in values if not is_bare_year(v)]
-                for value in fact_values[:4]:
+                fact_values = closest_values(sentence, matched_alias, canonical)
+                for value in fact_values:
                     normalized_value = value.strip()
                     key = (canonical, normalized_value.lower(), year, page_num, sentence)
                     if key in seen:
@@ -322,6 +376,7 @@ def extract_finance_metric_facts(pages: list[dict], doc_name: str) -> list[dict]
                         "year": year,
                         "page": page_num,
                         "evidence": sentence[:1000],
+                        "entity_hints": extract_entity_hints(sentence),
                     })
 
     return facts
@@ -515,6 +570,7 @@ def build_knowledge_graph(pages: list[dict], doc_name: str, driver: Driver) -> d
                         r.page = row.page,
                         r.pages = [row.page],
                         r.evidence = row.evidence,
+                        r.entity_hints = row.entity_hints,
                         r.weight = 10
                     """,
                     rows=rows,

@@ -31,13 +31,16 @@ Question: {question}
 
 Answer based only on the context above:"""
 
-    response = client.chat.completions.create(
-        model="gpt-4o",
-        max_tokens=600,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt}
-        ]
-    )
+    try:
+        response = client.chat.completions.create(
+            model="gpt-4o",
+            max_tokens=600,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt}
+            ]
+        )
+    except Exception as exc:
+        return f"Generation failed for {mode} RAG: {exc}"
 
     return response.choices[0].message.content.strip()

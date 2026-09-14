@@ -12,6 +12,19 @@ from openai import OpenAI
 import re
 
 
+def empty_score(reason: str) -> dict:
+    return {
+        "faithfulness_score": 0.0,
+        "total_claims": 0,
+        "supported": 0,
+        "contradicted": 0,
+        "not_found": 0,
+        "claim_results": [],
+        "failed_claims": [],
+        "skipped_reason": reason
+    }
+
+
 def extract_claims(answer: str, client: OpenAI) -> list[str]:
     """
     Uses GPT-4o to break an answer into individual verifiable claims.
@@ -31,11 +44,15 @@ Example format:
 2. Revenue grew 8% year-over-year
 3. Tim Cook is the CEO"""
 
-    response = client.chat.completions.create(
-        model="gpt-4o",
-        max_tokens=500,
-        messages=[{"role": "user", "content": prompt}]
-    )
+    try:
+        response = client.chat.completions.create(
+            model="gpt-4o",
+            max_tokens=500,
+            messages=[{"role": "user", "content": prompt}]
+        )
+    except Exception as exc:
+        print(f"  Claim extraction failed: {exc}")
+        return []
 
     raw = response.choices[0].message.content.strip()
 
@@ -80,11 +97,19 @@ VERDICT: [SUPPORTED|CONTRADICTED|NOT_FOUND]
 EVIDENCE: [quote the specific source text that led to your verdict, or "none found"]
 CONFIDENCE: [0.0-1.0]"""
 
-    response = client.chat.completions.create(
-        model="gpt-4o",
-        max_tokens=300,
-        messages=[{"role": "user", "content": prompt}]
-    )
+    try:
+        response = client.chat.completions.create(
+            model="gpt-4o",
+            max_tokens=300,
+            messages=[{"role": "user", "content": prompt}]
+        )
+    except Exception as exc:
+        return {
+            "claim": claim,
+            "verdict": "NOT_FOUND",
+            "evidence": f"Verification failed: {exc}",
+            "confidence": 0.0
+        }
 
     raw = response.choices[0].message.content.strip()
 
@@ -124,21 +149,14 @@ def score_answer(answer: str, source_chunks: list[dict], client: OpenAI) -> dict
     # Don't score if the answer is "not found"
     not_found_phrases = ["not found in document", "no information", "cannot find"]
     if len(answer.strip()) < 20 or any(p in answer.lower() for p in not_found_phrases):
-        return {
-            "faithfulness_score": 0.0,
-            "total_claims": 0,
-            "supported": 0,
-            "contradicted": 0,
-            "not_found": 0,
-            "claim_results": [],
-            "failed_claims": [],
-            "skipped_reason": "Answer was empty or not found — nothing to verify"
-        }
+        return empty_score("Answer was empty or not found — nothing to verify")
     
     
     print("  Extracting claims from answer...")
     claims = extract_claims(answer, client)
     print(f"  Found {len(claims)} claims to verify")
+    if not claims:
+        return empty_score("No verifiable claims could be extracted")
 
     results = []
     for i, claim in enumerate(claims):
